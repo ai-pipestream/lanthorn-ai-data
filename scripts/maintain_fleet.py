@@ -68,11 +68,13 @@ def remote_handoff(gid, host):
               f'p.rename(p.with_name(p.name + \\".pre-recovery\\")) if dead else None\n'
               f'"')
     try:
-        subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ForwardAgent=no', '-o', 'ConnectTimeout=8',
+        result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ForwardAgent=no', '-o', 'ConnectTimeout=8',
             host, script], capture_output=True, timeout=30)
-    except subprocess.TimeoutExpired: pass
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0
 
-def auto_recover(gid, a):
+def auto_recover(gid, a, records=None):
     # Checkpoint recovery for infra deaths (worker exit / broker expiry) on muse
     # queue games. Never for cli=None originals, never over unresolved output,
     # never past the per-day budget — those stay parked for supervised review.
@@ -92,7 +94,9 @@ def auto_recover(gid, a):
         # Adopt the manifest session if it moved, then return to ready.
         m = json.loads((base / 'manifest.json').read_text())
         if m.get('session_id') and m['session_id'] != a.get('session_id'):
-            remote_handoff(gid, a['host'])
+            if not remote_handoff(gid, a['host']):
+                a['error'] = 'remote recovery handoff failed; supervised review required'
+                return
             a.update(session_id=m['session_id'], sent={})
             a.pop('sent_host', None)
         a.update(state='ready', error=None)
@@ -112,13 +116,15 @@ def auto_recover(gid, a):
     write_json(cfg_path, {'games': [entry]})
     a['auto_recoveries'] = tries + [now_ts]
     a['recovery_in_progress'] = now_ts
+    if records is not None:
+        write_json(CONTROL / 'assignments.json', records)
     with (ROOT / 'runs' / f'fleet-broker-{gid}.log').open('ab') as out:
-        subprocess.Popen(['python3', 'scripts/recover_broker.py', str(cfg_path), '--hours', '24'],
+        child = subprocess.Popen(['python3', 'scripts/recover_broker.py', str(cfg_path), '--hours', '24'],
              cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
     prev = manifest.get('session_id')
     deadline = time.monotonic() + 90
     new_session = None
-    while time.monotonic() < deadline:
+    while child.poll() is None and time.monotonic() < deadline:
         try:
             r = json.loads((base / 'recovery.json').read_text())
             m = json.loads((base / 'manifest.json').read_text())
@@ -126,6 +132,9 @@ def auto_recover(gid, a):
                 new_session = r['session_id']; break
         except (OSError, ValueError): pass
         time.sleep(1)
+    if not new_session and child.poll() is None:
+        a['error'] = 'auto-recovery broker is still running; waiting for it to exit'
+        return
     a.pop('recovery_in_progress', None)
     if not new_session:
         # A failed recovery can leave latest.json stamped with the aborted session
@@ -141,7 +150,9 @@ def auto_recover(gid, a):
         a['bad_checkpoints'] = list(a.get('bad_checkpoints', ())) + [checkpoint]
         a['error'] = 'auto-recovery spawned but restore did not confirm; supervised review required'
         return
-    remote_handoff(gid, a['host'])
+    if not remote_handoff(gid, a['host']):
+        a['error'] = 'remote recovery handoff failed; supervised review required'
+        return
     a.update(session_id=new_session, state='ready', error=None, sent={})
     for k in ('worker', 'sent_host'): a.pop(k, None)
 def assignments():
@@ -342,7 +353,9 @@ def tick():
                 try: os.kill(bpid, 15)
                 except OSError: pass
     if cfg['enabled'] and not circuit_open():
-        for rgid, ra in records.items(): auto_recover(rgid, ra)
+        for rgid, ra in records.items():
+            try: auto_recover(rgid, ra, records)
+            except Exception as exc: ra['error'] = f'auto-recovery failed: {exc}'
     write_json(CONTROL / 'assignments.json', records)
     circuit_update(records)
     if cfg['enabled'] and not circuit_open():

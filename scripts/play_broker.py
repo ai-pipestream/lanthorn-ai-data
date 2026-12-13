@@ -157,7 +157,9 @@ class Game:
             menu=r'file|save to|restore from'
             first=self.send(verb,meta,action)
             rows=[first]
-            if not (first['engine_state'] == 'awaiting_input_or_idle' and re.search(menu,first['response'],re.I)):
+            keypause = (first['engine_state'] == 'awaiting_input_or_idle'
+                        and re.search(r'press (?:a key|enter|return)', first['response'], re.I))
+            if not (first['engine_state'] == 'awaiting_input_or_idle' and re.search(menu,first['response'],re.I)) and keypause:
                 # Intro any-key pauses swallow the verb as the keypress (gourmet,
                 # fine-tuned): advance one Return and retry the verb once.
                 rows.append(self.send('',meta,'keypause_advance'))
